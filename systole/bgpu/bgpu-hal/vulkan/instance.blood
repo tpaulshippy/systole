@@ -45,6 +45,8 @@ fn wanted_extensions(entry: bgpu_vk.Entry, flags: u32) -> Vec<str> needs { bgpu_
             want(mut wanted, bgpu_vk.KHR_XLIB_SURFACE_NAME)
             want(mut wanted, bgpu_vk.KHR_XCB_SURFACE_NAME)
             want(mut wanted, bgpu_vk.KHR_WAYLAND_SURFACE_NAME)
+            // Android is the Linux tag; filtered by found.contains below, a no-op on desktop Linux.
+            want(mut wanted, bgpu_vk.KHR_ANDROID_SURFACE_NAME)
         }
         .Windows => want(mut wanted, bgpu_vk.KHR_WIN32_SURFACE_NAME),
         .MacOs => {

@@ -95,7 +95,11 @@ pub fn Entry.load() -> Entry needs { Vk, Library } fails { LoadError } {
     } else if std.os.target() is std.os.Os.MacOs {
         Entry.load_from("libvulkan.dylib")?
     } else {
-        Entry.load_from("libvulkan.so.1")?
+        // Android (the Linux tag) ships only libvulkan.so; desktop Linux ships libvulkan.so.1.
+        try { Entry.load_from("libvulkan.so")? } catch {
+            LoadError.MissingLibrary => Entry.load_from("libvulkan.so.1")?,
+            _ => ?,
+        }
     }
 }
 
