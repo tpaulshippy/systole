@@ -124,7 +124,11 @@ static void *run_thread(void *arg);
     self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     BGPUView *view = [[BGPUView alloc] initWithFrame:self.window.bounds];
     self.bgpuView = view;
-    [self.window addSubview:view];
+    // iOS 26+ terminates apps whose window has no rootViewController at
+    // the end of launch; the BGPUView itself is the controller's view.
+    UIViewController *rootController = [[UIViewController alloc] init];
+    rootController.view = view;
+    self.window.rootViewController = rootController;
     [self.window makeKeyAndVisible];
 
     // Retain into g_view: the Blood loop owns the surface built on this
@@ -210,6 +214,11 @@ uint32_t bgpu_host_destroyed(void) { return atomic_load(&g_destroyed); }
 
 uint32_t bgpu_host_sleep_ms(uint32_t ms) {
     usleep((useconds_t)ms * 1000);
+    return 0;
+}
+
+uint32_t bgpu_host_log_msg(const char *msg) {
+    NSLog(@"[bgpu_ios] %s", msg != NULL ? msg : "");
     return 0;
 }
 

@@ -195,17 +195,28 @@ Run 2026-12-27 (Xcode 27.3, Blood 0.0.23, SDK iPhoneSimulator27.3):
   only by class-name string (`UIApplicationMain`), so ld pulls nothing
   from the archive. With `-force_load` the binary is 10M and contains
   `_bgpu_ios_run`/`_bgpu_host_view` (verified with `nm`).
-- **G1 (screenshot): BLOCKED — `RUN BLOCKED: simctl wedged`** (not faked;
-  no screenshot exists). Probe `xcrun simctl list runtimes` (python3
-  subprocess, timeout=30) timed out; after
-  `pkill -f "simctl list"` + `killall com.apple.CoreSimulator.CoreSimulatorService`
-  the single retry also timed out at 30s:
-  ```
-  TIMEOUT after 30s: xcrun simctl list runtimes
-  TIMEOUT after 30s: xcrun simctl list runtimes (retry)
-  ```
-  `simdiskimaged` (root, pid 2265, up since Wed 10PM) is the suspected
-  wedge. To unblock and run G1 manually:
+- **G1 (screenshot): PASS** (2026-12-27, after unblocking — see below).
+  Red triangle on green clear fills the iPhone 16 Pro Max simulator
+  screen (`screenshots/triangle.png`). Three findings on the way:
+  1. `simctl` was wedged because Xcode 27.3's first-launch never ran:
+     every `simctl` call blocks in `xcodebuild -runFirstLaunch`.
+     Fixed by `sudo xcodebuild -runFirstLaunch` (+ downloading the
+     iOS 27.3 simulator runtime). `sudo killall -9 simdiskimaged`
+     alone did not fix it.
+  2. iOS 26.5 terminates apps whose window has no `rootViewController`
+     at end of launch — the host now installs a plain
+     `UIViewController` whose view is the `BGPUView`.
+  3. Default `request_device()` limits exceed the simulator Metal
+     adapter (`max_inter_stage_shader_variables 16 > 15`); the spike
+     now uses Systole viewer's
+     `Limits.downlevel_defaults().using_resolution(adapter.limits())`.
+  Known sharp edge: bgpu `configure` sets CAMetalLayer properties
+  from the render thread, which raises
+  `_raiseExceptionForBackgroundThreadLayerPropertyModification`;
+  Blood's ObjC bridge catches and logs it and rendering continues
+  (host pre-sets the same layer properties on the main thread).
+  Proper fix: compare-before-set in bgpu `configure` — tracked as a
+  known issue, not a silent pass. Original blocked runbook:
   ```sh
   sudo killall simdiskimaged        # or reboot
   xcrun simctl list runtimes        # should answer now

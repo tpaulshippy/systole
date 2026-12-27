@@ -15,6 +15,7 @@ Package {
             "bgpu_host_view", "bgpu_host_width", "bgpu_host_height",
             "bgpu_host_resumed", "bgpu_host_destroyed", "bgpu_host_sleep_ms",
             "bgpu_host_release_pending_layer",
+            "bgpu_host_log_msg",
         ]
         common: Link {
             c_sources: ["src/host.m"]

@@ -30,6 +30,12 @@ pub extern service IosHost {
     priv fn destroyed() -> u32 = "bgpu_host_destroyed"
     priv fn sleep_ms(ms: u32) -> u32 = "bgpu_host_sleep_ms"
     priv fn release_pending_layer() -> u32 = "bgpu_host_release_pending_layer"
+    priv fn log_msg(msg: std.ffi.CStr) -> u32 = "bgpu_host_log_msg"
+}
+
+priv fn log_it(msg: str) needs { IosHost, std.mem.Arena } {
+    let cs = std.ffi.CStr.from_str(msg) ?? c""
+    let _sent = IosHost.log_msg(cs)
 }
 
 /// Everything one window needs. Linear parts are `Option`s so they can be
@@ -45,25 +51,32 @@ linear struct App {
 
 /// Builds instance/surface/adapter/device/config/pipeline, or `.None`
 /// after closing whatever was made, in reverse order.
-priv fn make_app(view: u64, width: u32, height: u32) -> Option<App> needs { bgpu.Gpu, std.Log } {
+priv fn make_app(view: u64, width: u32, height: u32) -> Option<App> needs { bgpu.Gpu, std.Log, IosHost, std.mem.Arena } {
     let instance = bgpu.Instance.new(bgpu_types.InstanceDescriptor { backends: bgpu_types.Backends.METAL, display: .Some(.UiKit), backend_options: bgpu_types.BackendOptions { metal: bgpu_types.MetalBackendOptions { msl_version: .Some(.Version3_1) } } })
     let target = bgpu_core.WindowHandle { display: .Some(.UiKit), window: .UiKit { ui_view: view } }
     let surface = try { instance.create_surface(target)? } catch { _ => {
+        log_it("make_app: create_surface failed")
         instance.close()
         return .None
     } }
+    log_it("make_app: surface ok")
     let adapter = try { instance.request_adapter(compatible_surface: .Some(surface))? } catch { _ => {
+        log_it("make_app: request_adapter failed")
         surface.close()
         instance.close()
         return .None
     } }
-    let device = try { adapter.request_device()? } catch { _ => {
+    log_it("make_app: adapter ok")
+    let device = try { adapter.request_device(required_limits: bgpu_types.Limits.downlevel_defaults().using_resolution(adapter.limits()))? } catch { why => {
+        log_it("make_app: request_device failed: ${why.text()}")
         adapter.close()
         surface.close()
         instance.close()
         return .None
     } }
+    log_it("make_app: device ok")
     let .Some(config) = surface.get_default_config(adapter, width, height) else {
+        log_it("make_app: get_default_config returned None")
         device.close()
         adapter.close()
         surface.close()
@@ -229,7 +242,7 @@ priv fn destroy_app(move app: App) -> i32 needs { bgpu.Gpu, std.Log } {
 /// size change -> resize; paused -> sleep; else frame (FIFO present paces
 /// the loop). Returns 0 on clean destroy, negative on fatal failure
 /// (-1 init/frame, attach codes -1..-4).
-priv fn run_impl() -> i32 needs { bgpu.Gpu, std.Log, IosHost } {
+priv fn run_impl() -> i32 needs { bgpu.Gpu, std.Log, IosHost, std.mem.Arena } {
     while IosHost.view_ptr() == 0 {
         if IosHost.destroyed() != 0 { return 0 }
         IosHost.sleep_ms(16)
@@ -314,5 +327,5 @@ priv fn run_impl() -> i32 needs { bgpu.Gpu, std.Log, IosHost } {
 }
 
 @export("bgpu_ios_run") pub fn run() -> i32 {
-    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null, IosHost } { run_impl() } }
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null, IosHost, std.mem.Arena } { run_impl() } }
 }
