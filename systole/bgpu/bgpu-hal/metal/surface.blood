@@ -25,21 +25,31 @@ priv fn fills() -> bgpu_metal.CAAutoresizingMask { bgpu_metal.CAAutoresizingMask
 @derive(Copy) struct LayerOnView { layer_: bgpu_metal.CAMetalLayer, is_ours: bool }
 
 fn Instance.create_surface(i: Instance, _display: bgpu_types.RawDisplayHandle, window: bgpu_types.RawWindowHandle) -> Surface needs { bgpu_hal.Gpu } fails { bgpu_hal.InstanceError } {
-    let .AppKit { ns_view } = window else { fail bgpu_hal.InstanceError { message: "window handle is not a Metal-compatible handle" } }
-    let found = layer_on_view(i.objc, ns_view)?
+    let ptr = match window {
+        .AppKit { ns_view } => ns_view,
+        .UiKit { ui_view } => ui_view,
+        _ => fail bgpu_hal.InstanceError { message: "window handle is not a Metal-compatible handle" },
+    }
+    let found = layer_on_view(i.objc, ptr)?
     let s = Surface.from_layer(i.objc, found.layer_, found.is_ours)
     i.objc.release(found.layer_.raw)
     s
 }
 
 /// The layer of a view, if it is one of Metal's, or a new one that covers the view's. Views belong to the main thread.
-fn layer_on_view(o: bgpu_metal.Objc, ns_view: u64) -> LayerOnView needs { bgpu_hal.Gpu } fails { bgpu_hal.InstanceError } {
+fn layer_on_view(o: bgpu_metal.Objc, ptr: u64) -> LayerOnView needs { bgpu_hal.Gpu } fails { bgpu_hal.InstanceError } {
     let pool = o.open_pool()
     defer o.close_pool(move pool)
-    let view_ = bgpu_metal.NSView { raw: ns_view }
+    if o.is_kind(ptr, bgpu_metal.CAMetalLayer.class_(o)) {
+        // Handed a layer of Metal's directly: it is ours to take with the surface.
+        let _ = o.retain(ptr)
+        return LayerOnView { layer_: bgpu_metal.CAMetalLayer { raw: ptr }, is_ours: true }
+    }
+    let view_ = bgpu_metal.NSView { raw: ptr }
     let root = view_.layer_(o)
     if root.is_null() {
-        view_.set_wants_layer(o, true)
+        // A UIView raises on setWantsLayer:, which only an NSView knows.
+        if o.responds(view_.raw, c"setWantsLayer:") { view_.set_wants_layer(o, true) }
         root = view_.layer_(o)
     }
     if root.is_null() { fail bgpu_hal.InstanceError { message: "the view has no layer" } }
@@ -50,8 +60,10 @@ fn layer_on_view(o: bgpu_metal.Objc, ns_view: u64) -> LayerOnView needs { bgpu_h
     let own = bgpu_metal.CAMetalLayer.new(o)
     own.set_frame(o, root.bounds(o))
     own.set_autoresizing_mask(o, fills())
-    let window_ = view_.window(o)
-    own.set_contents_scale(o, if window_.is_null() { root.contents_scale(o) } else { window_.backing_scale_factor(o) })
+    let window_ = if o.responds(view_.raw, c"window") { view_.window(o) } else { bgpu_metal.NSWindow {} }
+    // NSWindow knows backingScaleFactor; a UIWindow does not, and the layer's contentsScale is the scale there.
+    let scale = if !window_.is_null() && o.responds(window_.raw, c"backingScaleFactor") { window_.backing_scale_factor(o) } else { root.contents_scale(o) }
+    own.set_contents_scale(o, scale)
     root.add_sublayer(o, bgpu_metal.CALayer { raw: own.raw })
     LayerOnView { layer_: own, is_ours: true }
 }
@@ -126,7 +138,7 @@ fn Surface.configure(s: Surface, device: Device, config: bgpu_hal.SurfaceConfigu
     l.set_device(o, device.c.device)
     l.set_pixel_format(o, device.c.formats.map_format(config.format))
     l.set_framebuffer_only(o, only_drawn)
-    if l.wants_extended_dynamic_range_content(o) != is_hdr { l.set_wants_extended_dynamic_range_content(o, is_hdr) }
+    if o.responds(l.raw, c"setWantsExtendedDynamicRangeContent:") && l.wants_extended_dynamic_range_content(o) != is_hdr { l.set_wants_extended_dynamic_range_content(o, is_hdr) }
     l.set_colorspace(o, color_space)
     o.release(color_space.addr)
     l.set_maximum_drawable_count(o, config.maximum_frame_latency.to_u64() + 1)
@@ -156,7 +168,7 @@ fn Surface.acquire_texture(s: Surface) -> bgpu_hal.AcquiredSurfaceTexture needs 
     let window = s.window()
     // Nothing gives textures of a window nobody sees back, so waiting for one would take for ever. One that was never seen
     // may be about to be.
-    if !window.is_null() {
+    if !window.is_null() && o.responds(window.raw, c"occlusionState") {
         let is_visible = window.occlusion_state(o).contains(bgpu_metal.NSWindowOcclusionState.Visible)
         let was_visible = std.sync.Mutex.with(s.state, |mut state: SurfaceState| -> bool {
             let before = state.has_been_visible
@@ -190,7 +202,8 @@ fn Surface.discard_texture(s: Surface) needs { bgpu_hal.Gpu } { s.objc.release(s
 fn Surface.present(s: Surface, q: Queue) needs { bgpu_hal.Gpu } {
     let drawable = s.take()
     if drawable.is_null() { return }
-    q.present(drawable, s.layer_.presents_with_transaction(s.objc))
+    let with_transaction = if s.objc.responds(s.layer_.raw, c"presentsWithTransaction") { s.layer_.presents_with_transaction(s.objc) } else { false }
+    q.present(drawable, with_transaction)
     s.objc.release(drawable.raw)
 }
 

@@ -63,7 +63,8 @@ pub fn symbol(name: std.ffi.CStr) -> u64 needs { Runtime } { if std.os.target() 
 /// Loads the frameworks, which stay for as long as the program, and looks everything up.
 pub fn Objc.load() -> Objc needs { Runtime } fails { LoadError } {
     let names = frameworks()
-    for i in 0..FRAMEWORKS { if open(names[i]) == 0 { fail LoadError {} } }
+    // AppKit (index 3) has no iOS counterpart, and nothing here needs it there; the rest must load.
+    for i in 0..FRAMEWORKS { if open(names[i]) == 0 && i != 3 { fail LoadError {} } }
     let register = symbol(c"sel_registerName")
     let get_class = symbol(c"objc_getClass")
     let c = Objc { send: symbol(c"objc_msgSend"), retain: symbol(c"objc_retain"), release: symbol(c"objc_release"), pool_push: symbol(c"objc_autoreleasePoolPush"), pool_pop: symbol(c"objc_autoreleasePoolPop") }
