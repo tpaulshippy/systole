@@ -1,0 +1,318 @@
+/// `bgpu_ios`: throwaway spike — a bgpu triangle behind a C ABI for UIKit.
+///
+/// Deviation from the original 6-export handle design, forced by the
+/// compiler (see README): `std.rt.shared_mutex_clone_at` /
+/// `std.rt.shared_mutex_raw_ptr` are unbound in user code
+/// (`[load] rejected unbound_name: std.rt.shared_mutex_clone_at`), so a
+/// `Shared<Mutex<Option<App>>>` cannot be turned into a C-held u64 handle
+/// and rebuilt on later calls. Instead there is one export,
+/// `bgpu_ios_run`, which blocks: the `App` lives in a Blood local
+/// across the whole loop, and the ObjC host (callbacks on the main thread,
+/// this loop on a thread it spawns) publishes view/size/resumed/
+/// destroyed through the `IosHost` extern service below.
+namespace bgpu_ios
+
+priv const TRIANGLE: str = "
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4(f32(i) - 1.0, f32(i % 2u) * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4(1.0, 0.0, 0.0, 1.0); }"
+
+/// The ObjC host's published view state (host.m atomics). 0/1 flags.
+/// `view_ptr()` is the retained `UIView*` (its `CAMetalLayer` backing layer
+/// is what bgpu's Metal surface uses; the patched bgpu `layer_on_view`
+/// accepts a `UIView` or a `CAMetalLayer` directly).
+pub extern service IosHost {
+    priv fn view_ptr() -> u64 = "bgpu_host_view"
+    priv fn width() -> u32 = "bgpu_host_width"
+    priv fn height() -> u32 = "bgpu_host_height"
+    priv fn resumed() -> u32 = "bgpu_host_resumed"
+    priv fn destroyed() -> u32 = "bgpu_host_destroyed"
+    priv fn sleep_ms(ms: u32) -> u32 = "bgpu_host_sleep_ms"
+    priv fn release_pending_layer() -> u32 = "bgpu_host_release_pending_layer"
+}
+
+/// Everything one window needs. Linear parts are `Option`s so they can be
+/// taken out with `std.mem.replace` and closed in order.
+linear struct App {
+    instance: Option<bgpu.Instance>,
+    surface: Option<bgpu.Surface>,
+    adapter: Option<bgpu.Adapter>,
+    device: Option<bgpu.Device>,
+    pipeline: Option<bgpu.RenderPipeline>,
+    config: Option<bgpu_types.SurfaceConfiguration>,
+}
+
+/// Builds instance/surface/adapter/device/config/pipeline, or `.None`
+/// after closing whatever was made, in reverse order.
+priv fn make_app(view: u64, width: u32, height: u32) -> Option<App> needs { bgpu.Gpu, std.Log } {
+    let instance = bgpu.Instance.new(bgpu_types.InstanceDescriptor { backends: bgpu_types.Backends.METAL, display: .Some(.UiKit), backend_options: bgpu_types.BackendOptions { metal: bgpu_types.MetalBackendOptions { msl_version: .Some(.Version3_1) } } })
+    let target = bgpu_core.WindowHandle { display: .Some(.UiKit), window: .UiKit { ui_view: view } }
+    let surface = try { instance.create_surface(target)? } catch { _ => {
+        instance.close()
+        return .None
+    } }
+    let adapter = try { instance.request_adapter(compatible_surface: .Some(surface))? } catch { _ => {
+        surface.close()
+        instance.close()
+        return .None
+    } }
+    let device = try { adapter.request_device()? } catch { _ => {
+        adapter.close()
+        surface.close()
+        instance.close()
+        return .None
+    } }
+    let .Some(config) = surface.get_default_config(adapter, width, height) else {
+        device.close()
+        adapter.close()
+        surface.close()
+        instance.close()
+        return .None
+    }
+    let caps = surface.get_capabilities(adapter)
+    if caps.present_modes.contains(.Fifo) { config.present_mode = .Fifo }
+    surface.configure(device, config)
+    let module = device.create_shader_module(source: .Wgsl(TRIANGLE))
+    let pipeline = device.create_render_pipeline(vertex: .{ module: module }, fragment: .Some(.{ module: module, targets: [.Some(.{ format: config.format })] }))
+    .Some(App { instance: .Some(move instance), surface: .Some(move surface), adapter: .Some(move adapter), device: .Some(move device), pipeline: .Some(pipeline), config: .Some(move config) })
+}
+
+/// Closes the surface (if any) and drops the config. The device survives.
+priv fn destroy_surface_app(mut app: App) -> i32 needs { bgpu.Gpu, std.Log } {
+    let taken = std.mem.replace(mut app.surface, .None)
+    let _old = std.mem.replace(mut app.config, .None)
+    match taken { .Some(s) => s.close(), .None => () }
+    0
+}
+
+/// Puts a linear handle back into its (empty) slot, closing any previous
+/// occupant. Plain assignment would discard the slot's old linear value.
+priv fn put_instance(mut app: App, move value: bgpu.Instance) needs { bgpu.Gpu, std.Log } {
+    match std.mem.replace(mut app.instance, .Some(move value)) { .Some(old) => old.close(), .None => () }
+}
+
+priv fn put_surface(mut app: App, move value: bgpu.Surface) needs { bgpu.Gpu, std.Log } {
+    match std.mem.replace(mut app.surface, .Some(move value)) { .Some(old) => old.close(), .None => () }
+}
+
+priv fn put_adapter(mut app: App, move value: bgpu.Adapter) needs { bgpu.Gpu, std.Log } {
+    match std.mem.replace(mut app.adapter, .Some(move value)) { .Some(old) => old.close(), .None => () }
+}
+
+priv fn put_device(mut app: App, move value: bgpu.Device) needs { bgpu.Gpu, std.Log } {
+    match std.mem.replace(mut app.device, .Some(move value)) { .Some(old) => old.close(), .None => () }
+}
+
+/// Rebuilds surface+config+configure on the existing device.
+/// Codes: 0 ok, -1 surface creation failed, -2 no usable config,
+/// -3 no instance/adapter/device (already destroyed), -4 bad arguments.
+priv fn attach_surface(mut app: App, view: u64, width: u32, height: u32) -> i32 needs { bgpu.Gpu, std.Log } {
+    if view == 0 || width == 0 || height == 0 { return -4 }
+    destroy_surface_app(mut app)
+    let instance_taken = std.mem.replace(mut app.instance, .None)
+    let .Some(instance) = instance_taken else { return -3 }
+    let target = bgpu_core.WindowHandle { display: .Some(.UiKit), window: .UiKit { ui_view: view } }
+    let surface = try { instance.create_surface(target)? } catch { _ => {
+        put_instance(mut app, move instance)
+        return -1
+    } }
+    put_instance(mut app, move instance)
+    let adapter_taken = std.mem.replace(mut app.adapter, .None)
+    let .Some(adapter) = adapter_taken else {
+        surface.close()
+        return -3
+    }
+    let .Some(config) = surface.get_default_config(adapter, width, height) else {
+        put_adapter(mut app, move adapter)
+        surface.close()
+        return -2
+    }
+    let caps = surface.get_capabilities(adapter)
+    if caps.present_modes.contains(.Fifo) { config.present_mode = .Fifo }
+    let device_taken = std.mem.replace(mut app.device, .None)
+    let .Some(device) = device_taken else {
+        put_adapter(mut app, move adapter)
+        surface.close()
+        return -3
+    }
+    surface.configure(device, config)
+    put_device(mut app, move device)
+    put_adapter(mut app, move adapter)
+    put_surface(mut app, move surface)
+    app.config = .Some(move config)
+    0
+}
+
+/// One frame: green clear, red triangle, present.
+/// Codes: 0 presented, 1 retry (Timeout/Occluded), 2 reconfigure
+/// (Outdated/Lost/Validation/suboptimal), -1 fatal (no surface/device/pipeline).
+priv fn frame_app(mut app: App) -> i32 needs { bgpu.Gpu, std.Log } {
+    let surface_taken = std.mem.replace(mut app.surface, .None)
+    let .Some(surface) = surface_taken else { return -1 }
+    let device_taken = std.mem.replace(mut app.device, .None)
+    let .Some(device) = device_taken else {
+        put_surface(mut app, move surface)
+        return -1
+    }
+    let pipeline_taken = std.mem.replace(mut app.pipeline, .None)
+    let .Some(pipeline) = pipeline_taken else {
+        put_surface(mut app, move surface)
+        put_device(mut app, move device)
+        return -1
+    }
+    let frame = try { surface.get_current_texture(device)? } catch { why => {
+        app.pipeline = .Some(pipeline)
+        put_device(mut app, move device)
+        put_surface(mut app, move surface)
+        if why is .Timeout | .Occluded { return 1 }
+        return 2
+    } }
+    let view_ = device.create_view(frame.texture())
+    let encoder = device.create_command_encoder()
+    let pass = encoder.begin_render_pass(color_attachments: [.Some(.{ view: view_, ops: .{ load: .Clear(.{ g: 1.0, a: 1.0 }) } })])
+    pass.set_pipeline(pipeline)
+    pass.draw(0..3)
+    pass.end(mut encoder)
+    device.submit([encoder.finish()])
+    let suboptimal = frame.is_suboptimal()
+    frame.present(surface, device)
+    put_surface(mut app, move surface)
+    put_device(mut app, move device)
+    app.pipeline = .Some(pipeline)
+    if suboptimal { return 2 }
+    0
+}
+
+/// Updates config size (min 1) and reconfigures.
+/// Codes: 0 ok, 1 deferred (no surface or no config yet), -1 no device.
+priv fn resize_app(mut app: App, width: u32, height: u32) -> i32 needs { bgpu.Gpu, std.Log } {
+    if app.surface is .None { return 1 }
+    if app.device is .None { return -1 }
+    let taken = std.mem.replace(mut app.config, .None)
+    let .Some(config) = taken else { return 1 }
+    config.width = std.num.max(width, 1)
+    config.height = std.num.max(height, 1)
+    let surface_taken = std.mem.replace(mut app.surface, .None)
+    let .Some(surface) = surface_taken else {
+        app.config = .Some(move config)
+        return 1
+    }
+    let device_taken = std.mem.replace(mut app.device, .None)
+    let .Some(device) = device_taken else {
+        put_surface(mut app, move surface)
+        app.config = .Some(move config)
+        return -1
+    }
+    surface.configure(device, config)
+    put_device(mut app, move device)
+    put_surface(mut app, move surface)
+    app.config = .Some(move config)
+    0
+}
+
+/// Closes surface, device, adapter, instance (in that order); pipeline is
+/// freed with the device. Consumes the app.
+priv fn destroy_app(move app: App) -> i32 needs { bgpu.Gpu, std.Log } {
+    let App { instance, surface, adapter, device, pipeline, config } = move app
+    let _pipeline = pipeline
+    let _config = config
+    match surface { .Some(s) => s.close(), .None => () }
+    match device { .Some(d) => d.close(), .None => () }
+    match adapter { .Some(a) => a.close(), .None => () }
+    match instance { .Some(i) => i.close(), .None => () }
+    0
+}
+
+/// Waits for the first view, builds the app, then loops: view gone ->
+/// destroy surface, let C release the pending layer, attach the next one;
+/// size change -> resize; paused -> sleep; else frame (FIFO present paces
+/// the loop). Returns 0 on clean destroy, negative on fatal failure
+/// (-1 init/frame, attach codes -1..-4).
+priv fn run_impl() -> i32 needs { bgpu.Gpu, std.Log, IosHost } {
+    while IosHost.view_ptr() == 0 {
+        if IosHost.destroyed() != 0 { return 0 }
+        IosHost.sleep_ms(16)
+    }
+    if IosHost.destroyed() != 0 { return 0 }
+    let .Some(app) = make_app(IosHost.view_ptr(), std.num.max(IosHost.width(), 1), std.num.max(IosHost.height(), 1)) else { return -1 }
+    let last_view = IosHost.view_ptr()
+    let last_width = std.num.max(IosHost.width(), 1)
+    let last_height = std.num.max(IosHost.height(), 1)
+    while true {
+        if IosHost.destroyed() != 0 { break }
+        let win = IosHost.view_ptr()
+        if win == 0 {
+            destroy_surface_app(mut app)
+            IosHost.release_pending_layer()
+            while IosHost.view_ptr() == 0 {
+                if IosHost.destroyed() != 0 {
+                    destroy_app(move app)
+                    IosHost.release_pending_layer()
+                    return 0
+                }
+                IosHost.sleep_ms(16)
+            }
+            let new_width = std.num.max(IosHost.width(), 1)
+            let new_height = std.num.max(IosHost.height(), 1)
+            let rc = attach_surface(mut app, IosHost.view_ptr(), new_width, new_height)
+            if rc != 0 {
+                destroy_app(move app)
+                return rc
+            }
+            last_view = IosHost.view_ptr()
+            last_width = new_width
+            last_height = new_height
+            continue
+        }
+        if win != last_view {
+            destroy_surface_app(mut app)
+            IosHost.release_pending_layer()
+            let new_width = std.num.max(IosHost.width(), 1)
+            let new_height = std.num.max(IosHost.height(), 1)
+            let rc = attach_surface(mut app, win, new_width, new_height)
+            if rc != 0 {
+                destroy_app(move app)
+                return rc
+            }
+            last_view = win
+            last_width = new_width
+            last_height = new_height
+            continue
+        }
+        let cur_width = std.num.max(IosHost.width(), 1)
+        let cur_height = std.num.max(IosHost.height(), 1)
+        if cur_width != last_width || cur_height != last_height {
+            let rc = resize_app(mut app, cur_width, cur_height)
+            if rc == 0 {
+                last_width = cur_width
+                last_height = cur_height
+            }
+        }
+        if IosHost.resumed() == 0 {
+            IosHost.sleep_ms(16)
+            continue
+        }
+        let rc = frame_app(mut app)
+        if rc == 1 {
+            IosHost.sleep_ms(1)
+            continue
+        }
+        if rc == 2 {
+            // Outdated/Lost/Validation/suboptimal: reconfigure same size.
+            let _rc = resize_app(mut app, cur_width, cur_height)
+            continue
+        }
+        if rc < 0 {
+            destroy_app(move app)
+            return rc
+        }
+    }
+    destroy_app(move app)
+    IosHost.release_pending_layer()
+    0
+}
+
+@export("bgpu_ios_run") pub fn run() -> i32 {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null, IosHost } { run_impl() } }
+}

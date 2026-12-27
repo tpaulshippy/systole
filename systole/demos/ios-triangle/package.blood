@@ -1,0 +1,25 @@
+/// `bgpu_ios`: throwaway spike — minimal bgpu triangle on iOS (UIKit + Metal, simulator).
+Package {
+    name: "bgpu_ios"
+    src: "src"
+    entry: "bgpu_ios.lib"
+    deps: [
+        Dep { name: "bgpu", allow_ffi: true, caps: [.Env] }
+        Dep { name: "bgpu_core", allow_ffi: true, caps: [.Env] }
+        Dep { name: "bgpu_types", caps: [.Env] }
+    ]
+    caps: [.Env]
+    ffi: Ffi {
+        symbols: [
+            "bgpu_ios_run",
+            "bgpu_host_view", "bgpu_host_width", "bgpu_host_height",
+            "bgpu_host_resumed", "bgpu_host_destroyed", "bgpu_host_sleep_ms",
+            "bgpu_host_release_pending_layer",
+        ]
+        common: Link {
+            c_sources: ["src/host.m"]
+            c_flags: ["-fobjc-arc"]
+            libs: []
+        }
+    }
+}
