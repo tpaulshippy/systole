@@ -104,6 +104,7 @@ fn world_of<G: std.Json>(v: std.json.Value) -> World<G> fails { std.json.Bad } {
     World {
         version: h.version, tick: h.tick, seed: h.seed, next_id: h.next_id, random: h.random, held: h.held.clone(), pointer: h.pointer
         typed: h.typed.clone(), ui: h.ui.clone(), contacts: h.contacts.clone(), prefabs: field(v, "prefabs") ?? empty_object(), entities
+        width: 1280, height: 720
     }
 }
 

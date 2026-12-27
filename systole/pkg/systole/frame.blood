@@ -91,6 +91,10 @@ pub fn World.sight<G>(w: World<G>, width: u64, height: u64) -> Sight fails { Ref
     fail Refusal { code: "no_camera", message: "nothing has a visible `camera`, so there is nothing to look through", hint: "add a `camera` to an entity" }
 }
 
+/// The sight for the size the world was last advanced at: what a tick uses to turn a pointer into a ray,
+/// so picking matches the size the interface was laid out at even when the window is resized.
+pub fn World.sight_now<G>(w: World<G>) -> Sight fails { Refusal } { w.sight(w.width, w.height)? }
+
 /// `p` as distances right, up and forward from the camera.
 fn Sight.from_eye(s: Sight, p: Vec3) -> Vec3 {
     let d = p.sub(s.eye.at)

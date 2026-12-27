@@ -233,6 +233,11 @@ pub struct World<G> {
     sounds: Vec<SoundInfo> = []
     /// How the project wants its interfaces to look. It isn't saved either.
     theme: Theme = .Slate
+    /// The size the world was last advanced at, in the project's pixels: the host's window or
+    /// surface size, so a tick can turn a pointer into a ray without being told the size again.
+    /// The host provides it on every tick; it isn't saved either.
+    width: u64 = 1280
+    height: u64 = 720
 }
 
 pub fn Entity.has_tag<G>(e: Entity<G>, tag: str) -> bool { e.tags.contains(tag) }
